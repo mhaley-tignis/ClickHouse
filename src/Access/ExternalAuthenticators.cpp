@@ -3,6 +3,8 @@
 #include <Access/SettingsAuthResponseParser.h>
 #include <Access/resolveSetting.h>
 #include <Common/Exception.h>
+#include <Common/Logger.h>
+#include <Common/logger_useful.h>
 #include <Common/SettingsChanges.h>
 #include <Common/SipHash.h>
 #include <Common/quoteString.h>
@@ -12,6 +14,8 @@
 #include <boost/algorithm/string/case_conv.hpp>
 #include <Poco/Util/AbstractConfiguration.h>
 
+#include <map>
+#include <memory>
 #include <optional>
 #include <utility>
 
@@ -21,6 +25,7 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
+    extern const int AUTHENTICATION_FAILED;
 }
 
 namespace
@@ -285,12 +290,47 @@ void ExternalAuthenticators::resetImpl()
     ldap_client_params_blueprint.clear();
     ldap_caches.clear();
     kerberos_params.reset();
+    token_processors.clear();
+    token_cache.clear();
 }
 
 void ExternalAuthenticators::reset()
 {
     std::lock_guard lock(mutex);
     resetImpl();
+}
+
+/// Parse the token processors, skipping any that fail.
+///
+/// A malformed processor is logged and ignored, not fatal to the others, matching
+/// how LDAP servers are parsed. A skipped processor simply validates nothing, so
+/// tokens that only it could have accepted are rejected (fail-closed per processor).
+static void parseTokenProcessors(std::map<String, std::shared_ptr<ITokenProcessor>> & token_processors,
+                        const Poco::Util::AbstractConfiguration & config,
+                        const String & token_processors_config,
+                        LoggerPtr log)
+{
+    Poco::Util::AbstractConfiguration::Keys token_processors_keys;
+    config.keys(token_processors_config, token_processors_keys);
+
+    /// Build into a local map first so the live set is never observed in a partially-constructed state.
+    /// Ordered so the auto-discovery iteration order in `checkTokenCredentials` is stable.
+    std::map<String, std::shared_ptr<ITokenProcessor>> parsed;
+
+    for (const auto & processor : token_processors_keys)
+    {
+        String prefix = fmt::format("{}.{}", token_processors_config, processor);
+        try
+        {
+            parsed[processor] = ITokenProcessor::parseTokenProcessor(config, prefix, processor);
+        }
+        catch (...)
+        {
+            tryLogCurrentException(log, "Could not parse token processor " + backQuote(processor));
+        }
+    }
+
+    token_processors = std::move(parsed);
 }
 
 void ExternalAuthenticators::setConfiguration(const Poco::Util::AbstractConfiguration & config, LoggerPtr log)
@@ -304,8 +344,12 @@ void ExternalAuthenticators::setConfiguration(const Poco::Util::AbstractConfigur
     std::size_t ldap_servers_key_count = 0;
     std::size_t kerberos_keys_count = 0;
     std::size_t http_auth_server_keys_count = 0;
+    std::size_t jwt_validators_count = 0;
+    std::size_t token_processors_count = 0;
 
     const String http_auth_servers_config = "http_authentication_servers";
+    const String jwt_validators_config = "jwt_validators";
+    const String token_processors_config = "token_processors";
 
     for (auto key : all_keys)
     {
@@ -318,6 +362,8 @@ void ExternalAuthenticators::setConfiguration(const Poco::Util::AbstractConfigur
         ldap_servers_key_count += (key == "ldap_servers");
         kerberos_keys_count += (key == "kerberos");
         http_auth_server_keys_count += (key == http_auth_servers_config);
+        jwt_validators_count += (key == jwt_validators_config);
+        token_processors_count += (key == token_processors_config);
     }
 
     if (ldap_servers_key_count > 1)
@@ -328,6 +374,12 @@ void ExternalAuthenticators::setConfiguration(const Poco::Util::AbstractConfigur
 
     if (http_auth_server_keys_count > 1)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Multiple http_authentication_servers sections are not allowed");
+
+    if (jwt_validators_count > 1)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Multiple {} sections are not allowed", jwt_validators_config);
+
+    if (token_processors_count > 1)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Multiple {} sections are not allowed", token_processors_config);
 
     Poco::Util::AbstractConfiguration::Keys http_auth_server_names;
     config.keys(http_auth_servers_config, http_auth_server_names);
@@ -383,6 +435,8 @@ void ExternalAuthenticators::setConfiguration(const Poco::Util::AbstractConfigur
     {
         tryLogCurrentException(log, "Could not parse Kerberos section");
     }
+
+    parseTokenProcessors(token_processors, config, token_processors_config, log);
 }
 
 static UInt128 computeParamsHash(const LDAPClient::Params & params, const LDAPClient::RoleSearchParamsList * role_search_params)
@@ -559,6 +613,133 @@ HTTPAuthClientParams ExternalAuthenticators::getHTTPAuthenticationParams(const S
     if (it == http_auth_servers.end())
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "HTTP server '{}' is not configured", server);
     return it->second;
+}
+
+bool ExternalAuthenticators::checkCredentialsAgainstProcessor(const ITokenProcessor & processor,
+                                                              TokenCredentials & credentials) const
+{
+    if (!processor.resolveAndValidate(credentials))
+    {
+        LOG_TRACE(getLogger("AccessTokenAuthentication"), "Failed authentication with access token by {}", processor.getProcessorName());
+        return false;
+    }
+
+    /// Clamp the credentials' expires_at to the processor's cache lifetime so
+    /// upper layers (notably `Session`) bind their lifetime to whichever is
+    /// shorter -- the token's own expiry or the operator-configured TTL. This
+    /// is a *post-validation finalization* of the credentials, not a cache
+    /// write; the actual token-cache entry is written by `primeTokenCache`
+    /// (see `checkTokenCredentials`).
+    auto default_expiration_ts = std::chrono::system_clock::now()
+                                 + std::chrono::seconds(processor.getTokenCacheLifetime());
+
+    if (credentials.getExpiresAt().has_value())
+    {
+        if (credentials.getExpiresAt().value() >= default_expiration_ts)
+        {
+            LOG_TRACE(getLogger("AccessTokenAuthentication"), "Token for user {} expires after default cache lifetime; using default TTL by {}", credentials.getUserName(), processor.getProcessorName());
+            credentials.setExpiresAt(default_expiration_ts);
+        }
+    }
+    else
+    {
+        credentials.setExpiresAt(default_expiration_ts);
+    }
+
+    LOG_DEBUG(getLogger("AccessTokenAuthentication"), "Authenticated user {} with access token by {}", quoteString(credentials.getUserName()), processor.getProcessorName());
+    return true;
+}
+
+void ExternalAuthenticators::primeTokenCache(const ITokenProcessor & processor,
+                                             const TokenCredentials & credentials) const
+{
+    /// Build a cache entry from the credentials state that
+    /// `checkCredentialsAgainstProcessor` finalized. Every successful validation
+    /// primes the cache; a hit is only ever adopted when it agrees with the
+    /// caller's processor pin (see `checkTokenCredentials`), so an entry primed by
+    /// the unpinned pre-user-lookup call cannot satisfy a later pinned request.
+    ///
+    /// The bounded SLRU cache replaces the old bi-map's manual bookkeeping: a
+    /// rotated token's old entry is evicted as the least-recently-used once the
+    /// cache fills, so no reverse index is needed. An expired entry lingering
+    /// until then is harmless -- it stays cryptographically expired and is
+    /// rejected by `TokenAuthCache::find`'s serve-time TTL check.
+    TokenAuthCache::Entry entry;
+    entry.user_name = credentials.getUserName();
+    entry.external_roles = credentials.getGroups();
+    entry.processor_name = processor.getProcessorName();
+    entry.expires_at = credentials.getExpiresAt().value_or(
+        std::chrono::system_clock::now() + std::chrono::seconds(processor.getTokenCacheLifetime()));
+
+    token_cache.add(credentials.getToken(), std::move(entry));
+    LOG_TRACE(getLogger("AccessTokenAuthentication"), "Cache entry for user {} added", quoteString(credentials.getUserName()));
+}
+
+bool ExternalAuthenticators::checkTokenCredentials(const TokenCredentials & credentials,
+                                                   const String & processor_name) const
+{
+    /// Snapshot the processor set under the mutex, then run the expensive crypto
+    /// verify WITHOUT the mutex (M-20). `shared_ptr` keeps each processor alive
+    /// even if a config reload swaps `token_processors` mid-validation. The token
+    /// cache has its own internal locking, so it is consulted and primed outside
+    /// `mutex`.
+    std::map<String, std::shared_ptr<ITokenProcessor>> processors_snapshot;
+    {
+        std::lock_guard lock{mutex};
+        if (token_processors.empty())
+            throw Exception(ErrorCodes::AUTHENTICATION_FAILED, "Token authentication is not configured");
+        processors_snapshot = token_processors;
+    }
+
+    /// Consult the bounded token cache. `TokenAuthCache::find` returns an entry
+    /// only if it is still within its TTL (it evicts and reports a miss otherwise),
+    /// so an expired token is never served from here.
+    if (auto cached = token_cache.find(credentials.getToken()); cached.has_value())
+    {
+        /// Enforce the per-user processor pin even on cache hit. A cache entry produced by
+        /// processor A must NOT be used to satisfy an authentication request that is pinned
+        /// to a different processor B. When the caller did not pin a processor (processor_name
+        /// is empty) any cached entry is acceptable.
+        if (processor_name.empty() || processor_name == cached->processor_name)
+        {
+            const_cast<TokenCredentials &>(credentials).setUserName(cached->user_name);
+            const_cast<TokenCredentials &>(credentials).setGroups(cached->external_roles);
+            const_cast<TokenCredentials &>(credentials).setExpiresAt(cached->expires_at);
+            LOG_TRACE(getLogger("AccessTokenAuthentication"), "Cache entry for user {} found, using it to authenticate", quoteString(cached->user_name));
+            return true;
+        }
+
+        LOG_TRACE(getLogger("AccessTokenAuthentication"),
+                  "Cached token entry was produced by processor {}, but authentication is pinned to {}; "
+                  "ignoring cache and re-authenticating via the pinned processor",
+                  cached->processor_name, processor_name);
+    }
+
+    /// Validation path runs WITHOUT the mutex. RSA/ECDSA verifies no longer
+    /// serialize the auth subsystem. Returns true once a processor accepts the
+    /// token (priming the cache), false to move on to the next one.
+    auto try_processor = [&](const std::shared_ptr<ITokenProcessor> & proc) -> bool
+    {
+        if (!checkCredentialsAgainstProcessor(*proc, const_cast<TokenCredentials &>(credentials)))
+            return false;
+        primeTokenCache(*proc, credentials);
+        return true;
+    };
+
+    if (processor_name.empty())
+    {
+        for (const auto & [name, proc] : processors_snapshot)
+        {
+            if (try_processor(proc))
+                return true;
+        }
+        return false;
+    }
+
+    const auto it = processors_snapshot.find(processor_name);
+    if (it == processors_snapshot.end())
+        return false;
+    return try_processor(it->second);
 }
 
 bool ExternalAuthenticators::checkHTTPBasicCredentials(
