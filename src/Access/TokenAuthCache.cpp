@@ -16,10 +16,6 @@ namespace DB
 
 namespace
 {
-    /// Upper bounds for the token authentication cache. SLRU evicts the
-    /// least-recently-used entry when full, so a server facing many distinct
-    /// tokens over its uptime cannot grow the cache without limit (the original
-    /// hand-rolled cache was unbounded).
     constexpr size_t TOKEN_CACHE_MAX_ENTRIES = 65536;
     constexpr size_t TOKEN_CACHE_MAX_SIZE_IN_BYTES = 128 * 1024 * 1024;
 }
@@ -44,7 +40,7 @@ std::optional<TokenAuthCache::Entry> TokenAuthCache::find(const String & token) 
     if (!mapped)
         return std::nullopt;
 
-    /// The policy never checks expiry on read -- this is the single place that does.
+    /// Ensure entry has not expired
     if (mapped->expires_at <= std::chrono::system_clock::now())
     {
         cache.remove(token);

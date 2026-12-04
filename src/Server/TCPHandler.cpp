@@ -2523,9 +2523,7 @@ void TCPHandler::receiveHello()
         const auto & external_authenticators = access_control.getExternalAuthenticators();
 
         /// Pre-user-lookup token validation: verify the bearer token so the username
-        /// it carries can drive the user lookup below. Unpinned (no processor name);
-        /// the authoritative, per-directory-pinned validation runs inside
-        /// `session->authenticate`. See `ExternalAuthenticators::checkTokenCredentials`.
+        /// it carries can drive the user lookup below.
         if (!external_authenticators.checkTokenCredentials(credentials))
             throw Exception(ErrorCodes::AUTHENTICATION_FAILED, "Token is invalid");
 

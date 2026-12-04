@@ -236,10 +236,19 @@ public:
     {
         expires_at = expires_at_;
     }
+    const String & getProcessorName() const
+    {
+        return processor_name;
+    }
+    void setProcessorName(const String & processor_name_)
+    {
+        processor_name = processor_name_;
+    }
 private:
     String token;
     std::set<String> groups;
     std::optional<std::chrono::system_clock::time_point> expires_at;
+    String processor_name;
 };
 
 }

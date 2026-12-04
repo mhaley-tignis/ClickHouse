@@ -349,13 +349,13 @@ bool authenticateUserByHTTP(
     else if (!bearer_token.empty())
     {
         const auto & access_control = global_context->getAccessControl();
-        const auto token_credentials = TokenCredentials(bearer_token);
+        /// Not const: `checkTokenCredentials` populates this credential in place with the
+        /// resolved identity (username, roles, expiry) before it is handed on.
+        auto token_credentials = TokenCredentials(bearer_token);
         const auto & external_authenticators = access_control.getExternalAuthenticators();
 
         /// Pre-user-lookup token validation: verify the bearer token so the username
-        /// it carries can drive the user lookup. Unpinned (no processor name); the
-        /// authoritative, per-directory-pinned validation runs inside
-        /// `session->authenticate`.
+        /// it carries can drive the user lookup.
         if (!external_authenticators.checkTokenCredentials(token_credentials))
             throw Exception(ErrorCodes::AUTHENTICATION_FAILED, "Invalid authentication: Token could not be verified.");
 
