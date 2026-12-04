@@ -346,6 +346,21 @@ bool authenticateUserByHTTP(
         }
     }
 #endif
+    else if (!bearer_token.empty())
+    {
+        const auto & access_control = global_context->getAccessControl();
+        /// Not const: `checkTokenCredentials` populates this credential in place with the
+        /// resolved identity (username, roles, expiry) before it is handed on.
+        auto token_credentials = TokenCredentials(bearer_token);
+        const auto & external_authenticators = access_control.getExternalAuthenticators();
+
+        /// Pre-user-lookup token validation: verify the bearer token so the username
+        /// it carries can drive the user lookup.
+        if (!external_authenticators.checkTokenCredentials(token_credentials))
+            throw Exception(ErrorCodes::AUTHENTICATION_FAILED, "Invalid authentication: Token could not be verified.");
+
+        current_credentials = std::make_unique<TokenCredentials>(token_credentials);
+    }
     else // I.e., now using user name and password strings ("Basic").
     {
         if (!current_credentials)
