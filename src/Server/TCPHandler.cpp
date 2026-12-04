@@ -6,6 +6,7 @@
 #include <string_view>
 #include <Access/AccessControl.h>
 #include <Access/Credentials.h>
+#include <Access/ExternalAuthenticators.h>
 #include <Columns/ColumnBLOB.h>
 #include <Compression/CompressedReadBuffer.h>
 #include <Compression/CompressedWriteBuffer.h>
@@ -2523,9 +2524,7 @@ void TCPHandler::receiveHello()
         const auto & external_authenticators = access_control.getExternalAuthenticators();
 
         /// Pre-user-lookup token validation: verify the bearer token so the username
-        /// it carries can drive the user lookup below. Unpinned (no processor name);
-        /// the authoritative, per-directory-pinned validation runs inside
-        /// `session->authenticate`. See `ExternalAuthenticators::checkTokenCredentials`.
+        /// it carries can drive the user lookup below.
         if (!external_authenticators.checkTokenCredentials(credentials))
             throw Exception(ErrorCodes::AUTHENTICATION_FAILED, "Token is invalid");
 

@@ -13,13 +13,7 @@ namespace DB
 
 /// Bounded cache of successfully-authenticated access tokens.
 ///
-/// Encapsulates the one correctness rule that every reader must honor: an entry
-/// is only valid until its `expires_at`. The underlying cache policy (SLRU)
-/// bounds memory by evicting the least-recently-used entry when full, but -- like
-/// every `CacheBase` policy -- it does NOT check expiry on read. Centralizing the
-/// check in `find` means no consumer can accidentally serve an expired token:
-/// `find` returns an entry only if it is still within its TTL, and evicts it
-/// otherwise.
+/// An entry is only valid until its `expires_at`.
 class TokenAuthCache
 {
 public:
@@ -27,9 +21,7 @@ public:
     {
         String user_name;
         std::set<String> external_roles;
-        /// Name of the token processor that produced this entry.
         String processor_name;
-        /// Absolute expiry, already clamped to min(token's own exp, processor cache lifetime).
         std::chrono::system_clock::time_point expires_at;
     };
 
@@ -51,8 +43,6 @@ private:
         size_t operator()(const Entry & entry) const;
     };
 
-    /// Token string -> entry. The token is the whole key; nothing about expiry
-    /// lives in the key because no policy consults it (the TTL check is `find`'s job).
     using Cache = CacheBase<String, Entry, std::hash<String>, EntryWeight>;
     mutable Cache cache;
 };
