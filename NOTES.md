@@ -100,3 +100,21 @@ where the handoff left latitude.
 integration-test image. It generates `configs/token_processors.xml` at import time (a
 generated artifact, not committed). If those pip packages are not already present, add
 them to the integration requirements.
+
+
+### Other Notes
+
+Linux build in docker:
+```
+docker run --rm --platform linux/arm64 --network=host \
+  --volume .:/ClickHouse --workdir /ClickHouse \
+  --volume clickhouse_ccache_linux:/ccache --env CCACHE_DIR=/ccache \
+  clickhouse/binary-builder \
+  bash -c "cmake -S . -B build_linux -G Ninja -DCMAKE_BUILD_TYPE=Release && \
+            ninja -C build_linux clickhouse"
+```
+
+Integration tests
+```
+python -m ci.praktika run "integration" --test test_token_authentication
+```
