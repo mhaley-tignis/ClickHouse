@@ -1644,7 +1644,7 @@ tar -czf ./ci/tmp/logs.tar.gz \
             os.environ[key] = value.strip()
 
     java_path = Shell.get_output(
-        r"update-alternatives --config java | sed -n 's/.*(providing \/usr\/bin\/java): //p'",
+        r"update-alternatives --config java </dev/null | sed -n 's/.*(providing \/usr\/bin\/java): //p'",
         verbose=True,
     )
     repeat_option = ""
